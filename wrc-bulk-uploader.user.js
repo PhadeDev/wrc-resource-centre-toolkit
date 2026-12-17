@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Westminster RC – Resource Center Toolkit
 // @namespace    https://westminster.cadetnet.mod.uk/
-// @version      4.33
+// @version      4.34
 // @description  Resource Centre upload, folder, link, bulk edit, and mapped bulk download tools.
 // @match        https://westminster.cadetnet.mod.uk/app/r/westminster/resource_centre/home*
 // @match        https://www.westminster.cadetnet.mod.uk/app/r/westminster/resource_centre/home*
@@ -49,7 +49,7 @@
     style.textContent = '#wrc-download-panel{border:1px solid #d6dce6!important;padding:0!important;border-radius:14px!important;box-shadow:0 12px 45px #182b4930!important}#wrc-download-panel strong{font-size:14px}#wrc-download-panel>div:first-child{padding:14px 18px;background:#f3f6fb;border-bottom:1px solid #e0e5ed}#wrc-dl-body{padding:0 18px 16px}#wrc-download-panel p{line-height:1.5;color:#536175}#wrc-download-panel button{padding:7px 10px;border:1px solid #ccd5e2;border-radius:7px;background:#f8fafc;color:#253751;cursor:pointer}#wrc-download-panel button:disabled{opacity:.45;cursor:default}#wrc-dl-start{background:#165bd4!important;color:white!important;border-color:#165bd4!important}#wrc-download-panel input,#wrc-download-panel select{box-sizing:border-box;padding:6px;border:1px solid #cbd5e1;border-radius:6px;max-width:100%}#wrc-dl-status{background:#edf3ff;padding:10px;border-radius:8px;color:#214776!important}#wrc-dl-log{border:1px solid #e1e7ef;border-radius:8px;padding:8px;overflow-wrap:anywhere;white-space:pre-wrap}#wrc-dl-log>div{padding:6px 0;border-bottom:1px solid #edf0f5}';
     document.body.appendChild(style);
     panel.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center"><strong>Resource Centre Toolkit v4.33</strong><button type="button" id="wrc-dl-min" aria-label="Minimise downloads">−</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:center"><strong>Resource Centre Toolkit v4.34</strong><button type="button" id="wrc-dl-min" aria-label="Minimise downloads">−</button></div>
       <div id="wrc-dl-body">
         <h3 style="margin:12px 0 6px">Bulk download</h3>
         <p>Downloads files currently displayed in Manage Documents. Apply your filters and increase rows per page first. Other pages are not included.</p>
@@ -66,6 +66,7 @@
           <p id="wrc-dl-selection" role="status" style="margin:8px 0 0"></p>
         </fieldset>
         <button type="button" id="wrc-dl-preview">Scan / preview</button>
+        <button type="button" id="wrc-dl-sizes" title="Reads only the size of displayed documents that share a file name, then saves a CSV. Nothing is downloaded.">Check same-name sizes</button>
         <p>Select a parent to include its subfolders, then untick branches to exclude them. Search only changes what you see. Scan / preview shows the final paths under your download folder. Only displayed documents are included.</p>
         <button type="button" id="wrc-dl-folder">Choose download folder</button>
         <p id="wrc-dl-destination">No folder selected.</p>
@@ -273,7 +274,7 @@
         status(`${plan.matched} matching displayed records; ${plan.files.length} files to fetch; ${plan.copies} folder copies; ${plan.missing} mapped IDs not eligible/displayed; ${plan.skipped.length} zero-entry rows. Nothing downloaded.`);
       } catch (error) { status(error.message); }
     };
-    for (const id of ['folder', 'start', 'metadata', 'preview']) get(id).disabled = true;
+    for (const id of ['folder', 'start', 'metadata', 'preview', 'sizes']) get(id).disabled = true;
     const restoreMapping = rememberDownloadFolder(undefined, 'saved_mapping').then(saved => {
       if (!saved) { describeMapping('No saved mapping. Import a CSV once to remember it.'); return; }
       try {
@@ -291,7 +292,7 @@
     }).catch(() => { status('Folder memory unavailable. Choose a download folder for this session.'); });
     Promise.allSettled([restoreMapping, restoreDestination]).then(() => {
       mappingReady = true;
-      for (const id of ['folder', 'start', 'metadata', 'preview', 'clear-mapping']) get(id).disabled = false;
+      for (const id of ['folder', 'start', 'metadata', 'preview', 'sizes', 'clear-mapping']) get(id).disabled = false;
     });
     get('folder').onclick = async () => {
       if (!window.showDirectoryPicker) {
@@ -313,6 +314,70 @@
       for (const controller of controllers) controller.abort();
       record('stop_requested', { active: controllers.size });
       status('Stopping. Any file already being saved will finish.');
+    };
+    get('sizes').onclick = async () => {
+      if (busy) return;
+      let groups;
+      try { groups = sameNameGroups(collectDisplayedDownloads(document)); }
+      catch (error) { status(error.message); return; }
+      if (!groups.length) { status('No displayed documents share a file name.'); return; }
+      try { settings(); } catch (error) { status(error.message); return; }
+      const files = groups.flat();
+      runId = new Date().toISOString() + '-' + events.length;
+      busy = true;
+      stopped = false;
+      runReason = '';
+      const locked = ['start', 'folder', 'metadata', 'tree', 'picker', 'preview', 'sizes', 'clear-mapping'];
+      for (const id of locked) get(id).disabled = true;
+      get('stop').disabled = false;
+      const found = new Map();
+      let checked = 0, failed = 0, consecutiveFailures = 0;
+      record('size_check_started', { documents: files.length, groups: groups.length, ...settings() });
+      try {
+        await runDownloadPool(files, settings, async file => {
+          const controller = new AbortController();
+          controllers.add(controller);
+          const timeout = setTimeout(() => controller.abort(), 120000);
+          try {
+            const bytes = await readStorageSize(await resolveDownloadUrl(file.id, controller.signal), controller);
+            found.set(file.id, { bytes, note: '' });
+            consecutiveFailures = 0;
+            record('size_checked', { id: file.id, name: file.name, bytes });
+          } catch (error) {
+            if (stopped) return;
+            failed++;
+            consecutiveFailures++;
+            found.set(file.id, { bytes: null, note: downloadLogError(error) });
+            record('file_failed', { id: file.id, name: file.name, phase: 'size_check', error: downloadLogError(error), httpStatus: error.httpStatus || Number(error.message.match(/HTTP (\d+)/)?.[1]) || null });
+            if (/HTTP (401|403|429|503)|Session expired|Storage fetch failed|APEX download helper unavailable/i.test(error.message) || consecutiveFailures >= 3) {
+              stopped = true;
+              runReason = consecutiveFailures >= 3 ? 'repeated_failures' : 'blocking_response';
+              for (const active of controllers) active.abort();
+              record('run_halted', { reason: runReason, message: 'Resolve the session or server issue before trying again. No automatic retries.' });
+            }
+          } finally { checked++; clearTimeout(timeout); controllers.delete(controller); }
+        }, () => stopped, progress => status(`Checking sizes ${checked}/${files.length}; ${progress.active} active; ${failed} failed. Nothing is downloaded.`),
+        () => { stopped = true; runReason = 'invalid_speed'; for (const active of controllers) active.abort(); });
+      } catch (error) {
+        stopped = true; runReason = 'invalid_speed';
+        record('run_halted', { reason: runReason, error: downloadLogError(error) });
+      } finally {
+        busy = false;
+        for (const id of locked) get(id).disabled = false;
+        get('tree').disabled = !metadata;
+        get('stop').disabled = true;
+        const sizeOf = file => found.get(file.id)?.bytes ?? null;
+        const rows = files.map(file => ({ name: file.name, id: file.id, bytes: sizeOf(file), note: found.get(file.id)?.note || (found.has(file.id) ? '' : 'not checked') }));
+        const complete = groups.filter(group => group.every(file => sizeOf(file) !== null));
+        const same = complete.filter(group => new Set(group.map(sizeOf)).size === 1).length;
+        const blob = new Blob([sizeCheckCsv(rows)], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url; link.download = 'wrc-same-name-sizes-' + new Date().toISOString().replace(/[:.]/g, '-') + '.csv';
+        link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+        record('size_check_finished', { groups: groups.length, same, different: complete.length - same, incomplete: groups.length - complete.length, stopped, reason: runReason || 'complete' });
+        status(`${stopped ? 'Stopped' : 'Finished'}: ${groups.length} same-name groups (${files.length} documents): ${same} same size, ${complete.length - same} different sizes, ${groups.length - complete.length} incomplete. A CSV was saved to your browser downloads for the migration kit.`);
+      }
     };
     get('start').onclick = async () => {
       if (busy) return;
@@ -343,7 +408,7 @@
       busy = true;
       stopped = false;
       runReason = '';
-      for (const id of ['start', 'folder', 'metadata', 'tree', 'picker', 'preview', 'clear-mapping']) get(id).disabled = true;
+      for (const id of ['start', 'folder', 'metadata', 'tree', 'picker', 'preview', 'sizes', 'clear-mapping']) get(id).disabled = true;
       get('stop').disabled = false;
       let done = 0, failed = 0, attempted = 0, staged = 0, savedCopies = 0, consecutiveFailures = 0, downloadedBytes = 0;
       const totalFiles = files.length;
@@ -439,7 +504,7 @@
           } catch (error) { record('file_failed', { phase: 'recovery_ready', error: downloadLogError(error) }); }
         }
         busy = false;
-        for (const id of ['start', 'folder', 'delay', 'metadata', 'preview', 'clear-mapping']) get(id).disabled = false;
+        for (const id of ['start', 'folder', 'delay', 'metadata', 'preview', 'sizes', 'clear-mapping']) get(id).disabled = false;
         get('tree').disabled = !metadata;
         get('picker').disabled = false;
         get('stop').disabled = true;
@@ -476,6 +541,43 @@
       if (active.size || (next < files.length && !isStopped() && !failure)) await new Promise(resolve => setTimeout(resolve, 50));
     }
     if (failure) throw failure;
+  }
+
+  function sameNameGroups(files) {
+    const byName = new Map();
+    for (const file of files) {
+      const key = file.name.toLowerCase();
+      if (!byName.has(key)) byName.set(key, []);
+      byName.get(key).push(file);
+    }
+    return [...byName.values()].filter(group => new Set(group.map(file => file.id)).size > 1);
+  }
+
+  // Reads only the Content-Length header, then cancels the body, so nothing is downloaded.
+  async function readStorageSize(storageUrl, controller) {
+    let response;
+    try { response = await fetch(storageUrl, { credentials: 'omit', signal: controller.signal }); }
+    catch (error) {
+      if (error.name === 'AbortError') throw error;
+      throw new Error('Storage fetch failed (network or browser cross-origin restriction). Run stopped.');
+    }
+    try {
+      if (!response.ok) {
+        const error = new Error('HTTP ' + response.status);
+        error.httpStatus = response.status;
+        throw error;
+      }
+      if (response.redirected && /login|signin|sign-in/i.test(response.url)) throw new Error('Session expired. Sign in again.');
+      const header = response.headers?.get('content-length');
+      const bytes = header === null || header === undefined || header === '' ? NaN : Number(header);
+      if (!Number.isFinite(bytes) || bytes < 0) throw new Error('The storage response did not report a file size.');
+      return bytes;
+    } finally { controller.abort(); }
+  }
+
+  function sizeCheckCsv(rows) {
+    const cell = value => /[",\r\n]/.test(String(value)) ? '"' + String(value).replace(/"/g, '""') + '"' : String(value);
+    return ['File Name,Source Record ID,Size Bytes,Note', ...rows.map(row => [row.name, row.id, row.bytes ?? '', row.note || ''].map(cell).join(','))].join('\r\n') + '\r\n';
   }
 
   function safeDownloadRetryAfter(value) {
@@ -907,7 +1009,7 @@
 
 
   // ── Pacing config ──────────────────────────────────────────────────────────
-  const SCRIPT_VERSION  = '4.33';
+  const SCRIPT_VERSION  = '4.34';
   const MIN_DELAY_S      = 5;
   const MAX_DELAY_S      = 12;
   const IFRAME_TIMEOUT_MS = 10000;
